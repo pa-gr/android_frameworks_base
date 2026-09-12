@@ -34,6 +34,7 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.TetheringManager;
 import android.os.Handler;
 import android.os.HandlerExecutor;
 import android.os.PowerManager;
@@ -41,6 +42,7 @@ import android.os.Process;
 import android.os.UserHandle;
 import android.provider.Settings;
 import android.telephony.SubscriptionManager;
+import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
 import android.util.Slog;
 
@@ -63,17 +65,22 @@ public class Smart5gService extends SystemService {
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
             .build();
 
+    private static final int CALL_STATE_UNINITIALIZED = -1;
+
     private final Context mContext;
     private final ServiceThread mHandlerThread;
     private final Handler mHandler;
     private final Executor mHandlerExecutor;
+    private final Map<Integer, CallStateCallback> mCallStateCallbacks = new HashMap<>();
 
     private TelephonyManager mTelephonyManager;
     private SubscriptionManager mSubManager;
     private ConnectivityManager mConnectivityManager;
+    private TetheringManager mTetheringManager;
     private PowerManager mPowerManager;
 
     private boolean mIsOnMobileData, mIsPowerSaveMode;
+    private boolean mIsTetheringActive;
     private int[] mActiveSubIds = new int[0];
     private int mDefaultDataSubId = INVALID_SUBSCRIPTION_ID;
 
@@ -139,6 +146,19 @@ public class Smart5gService extends SystemService {
         }
     };
 
+    private final TetheringManager.TetheringEventCallback mTetheringEventCallback =
+            new TetheringManager.TetheringEventCallback() {
+        @Override
+        public void onTetheredInterfacesChanged(List<String> interfaces) {
+            final boolean active = !interfaces.isEmpty();
+            if (active != mIsTetheringActive) {
+                mIsTetheringActive = active;
+                dlog("Tethering active: " + active);
+                update();
+            }
+        }
+    };
+
     private final SubscriptionManager.OnSubscriptionsChangedListener mSubListener =
             new SubscriptionManager.OnSubscriptionsChangedListener() {
         @Override
@@ -149,6 +169,7 @@ public class Smart5gService extends SystemService {
                 dlog("active subs changed, was: " + Arrays.toString(mActiveSubIds)
                         + ", now: " + Arrays.toString(subs));
                 // re-register content observers
+                unregisterCallStateCallbacks();
                 mContext.getContentResolver().unregisterContentObserver(mSettingObserver);
                 for (int subId : subs) {
                     dlog("registering content observer for subId " + subId);
@@ -156,6 +177,7 @@ public class Smart5gService extends SystemService {
                             Settings.System.getUriFor(SMART_5G + subId), false, mSettingObserver);
                     mContext.getContentResolver().registerContentObserver(
                             Settings.Global.getUriFor(MOBILE_DATA + subId), false, mSettingObserver);
+                    registerCallStateCallback(subId);
                 }
                 mActiveSubIds = subs;
                 update();
@@ -193,6 +215,7 @@ public class Smart5gService extends SystemService {
                 mTelephonyManager = mContext.getSystemService(TelephonyManager.class);
                 mSubManager = mContext.getSystemService(SubscriptionManager.class);
                 mConnectivityManager = mContext.getSystemService(ConnectivityManager.class);
+                mTetheringManager = mContext.getSystemService(TetheringManager.class);
                 mPowerManager = mContext.getSystemService(PowerManager.class);
             });
         } else if (phase == SystemService.PHASE_BOOT_COMPLETED) {
@@ -206,8 +229,34 @@ public class Smart5gService extends SystemService {
                 mConnectivityManager.registerNetworkCallback(
                         INTERNET_NETWORK_REQUEST, mNetworkCallback, mHandler);
                 mSubManager.addOnSubscriptionsChangedListener(mHandlerExecutor, mSubListener);
+                if (mTetheringManager != null) {
+                    mTetheringManager.registerTetheringEventCallback(
+                            mHandlerExecutor, mTetheringEventCallback);
+                }
             });
         }
+    }
+
+    private void registerCallStateCallback(int subId) {
+        try {
+            final TelephonyManager tm = mTelephonyManager.createForSubscriptionId(subId);
+            final CallStateCallback callback = new CallStateCallback(subId, tm);
+            mCallStateCallbacks.put(subId, callback);
+            tm.registerTelephonyCallback(mHandlerExecutor, callback);
+        } catch (SecurityException | IllegalStateException | NullPointerException e) {
+            Slog.w(TAG, "Unable to monitor call state for subId " + subId, e);
+        }
+    }
+
+    private void unregisterCallStateCallbacks() {
+        for (CallStateCallback callback : mCallStateCallbacks.values()) {
+            try {
+                callback.mTelephonyManager.unregisterTelephonyCallback(callback);
+            } catch (SecurityException | IllegalStateException | NullPointerException e) {
+                Slog.w(TAG, "Unable to unregister call state callback", e);
+            }
+        }
+        mCallStateCallbacks.clear();
     }
 
     private boolean isEnabled(int subId) {
@@ -222,6 +271,10 @@ public class Smart5gService extends SystemService {
     private void update() {
         if (mActiveSubIds == null || mActiveSubIds.length == 0) {
             dlog("update: return, no active subs!");
+            return;
+        }
+        if (hasActiveOrUninitializedCall()) {
+            dlog("Holding radio policy while call state is active or uninitialized");
             return;
         }
         for (int subId : mActiveSubIds) {
@@ -261,6 +314,9 @@ public class Smart5gService extends SystemService {
             dlog("shouldDisable5g: mobile data is disabled for subId " + subId);
             return true;
         }
+        if (mIsTetheringActive && subId == mDefaultDataSubId) {
+            return false;
+        }
         dlog("shouldDisable5g: subId=" + subId + " mIsPowerSaveMode=" + mIsPowerSaveMode
                 + " mIsOnMobileData=" + mIsOnMobileData + " mDefaultDataSubId="
                 + mDefaultDataSubId);
@@ -268,6 +324,43 @@ public class Smart5gService extends SystemService {
                 || !mIsOnMobileData // we aren't on mobile data
                 // this isn't the default data sim
                 || (mDefaultDataSubId != INVALID_SUBSCRIPTION_ID && subId != mDefaultDataSubId);
+    }
+
+    private boolean hasActiveOrUninitializedCall() {
+        for (int subId : mActiveSubIds) {
+            final CallStateCallback callback = mCallStateCallbacks.get(subId);
+            if (callback == null || callback.mCallState != TelephonyManager.CALL_STATE_IDLE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private final class CallStateCallback extends TelephonyCallback implements
+            TelephonyCallback.CallStateListener, TelephonyCallback.DataEnabledListener {
+        private final int mSubId;
+        private final TelephonyManager mTelephonyManager;
+        private int mCallState = CALL_STATE_UNINITIALIZED;
+
+        CallStateCallback(int subId, TelephonyManager telephonyManager) {
+            mSubId = subId;
+            mTelephonyManager = telephonyManager;
+        }
+
+        @Override
+        public void onCallStateChanged(int state) {
+            if (state != mCallState) {
+                mCallState = state;
+                dlog("Call state changed for subId " + mSubId + ": " + state);
+                update();
+            }
+        }
+
+        @Override
+        public void onDataEnabledChanged(boolean enabled, int reason) {
+            dlog("Data enabled changed for subId " + mSubId + ": " + enabled);
+            update();
+        }
     }
 
     private static void dlog(String msg) {
