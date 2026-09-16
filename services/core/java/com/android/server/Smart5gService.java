@@ -58,6 +58,8 @@ public class Smart5gService extends SystemService {
     private static final String TAG = "Smart5gService";
     private static final boolean DEBUG = true;
 
+    private static final long POST_CALL_GUARD_MS = 4_000;
+
     private static final NetworkRequest INTERNET_NETWORK_REQUEST =
             new NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -83,6 +85,13 @@ public class Smart5gService extends SystemService {
     private boolean mIsTetheringActive;
     private int[] mActiveSubIds = new int[0];
     private int mDefaultDataSubId = INVALID_SUBSCRIPTION_ID;
+    private boolean mIsPostCallGuardActive;
+
+    private final Runnable mPostCallGuardRunnable = () -> {
+        mIsPostCallGuardActive = false;
+        dlog("Post-call guard ended");
+        update();
+    };
 
     private final ContentObserver mSettingObserver;
 
@@ -273,8 +282,8 @@ public class Smart5gService extends SystemService {
             dlog("update: return, no active subs!");
             return;
         }
-        if (hasActiveOrUninitializedCall()) {
-            dlog("Holding radio policy while call state is active or uninitialized");
+        if (hasActiveOrUninitializedCall() || mIsPostCallGuardActive) {
+            dlog("Holding radio policy for call state");
             return;
         }
         for (int subId : mActiveSubIds) {
@@ -336,6 +345,28 @@ public class Smart5gService extends SystemService {
         return false;
     }
 
+    private boolean hasActiveCall() {
+        for (CallStateCallback callback : mCallStateCallbacks.values()) {
+            if (callback.mCallState != CALL_STATE_UNINITIALIZED
+                    && callback.mCallState != TelephonyManager.CALL_STATE_IDLE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void startPostCallGuard() {
+        mHandler.removeCallbacks(mPostCallGuardRunnable);
+        mIsPostCallGuardActive = true;
+        mHandler.postDelayed(mPostCallGuardRunnable, POST_CALL_GUARD_MS);
+        dlog("Post-call guard started");
+    }
+
+    private void cancelPostCallGuard() {
+        mHandler.removeCallbacks(mPostCallGuardRunnable);
+        mIsPostCallGuardActive = false;
+    }
+
     private final class CallStateCallback extends TelephonyCallback implements
             TelephonyCallback.CallStateListener, TelephonyCallback.DataEnabledListener {
         private final int mSubId;
@@ -350,8 +381,15 @@ public class Smart5gService extends SystemService {
         @Override
         public void onCallStateChanged(int state) {
             if (state != mCallState) {
+                final boolean wasActiveCall = hasActiveCall();
                 mCallState = state;
                 dlog("Call state changed for subId " + mSubId + ": " + state);
+                final boolean isActiveCall = hasActiveCall();
+                if (wasActiveCall && !isActiveCall) {
+                    startPostCallGuard();
+                } else if (isActiveCall) {
+                    cancelPostCallGuard();
+                }
                 update();
             }
         }
