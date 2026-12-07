@@ -161,7 +161,8 @@ constructor(
     private lateinit var carrierIconSlots: List<String>
     private lateinit var mShadeCarrierGroupController: ShadeCarrierGroupController
 
-    private val clock: Clock = header.requireViewById(R.id.clock)
+    private val clock: Clock =
+        header.requireViewById<Clock>(R.id.clock).apply { setShouldApplyPadding(false) }
     private val date: TextView = header.requireViewById(R.id.date)
     private val iconContainer: StatusIconContainer = header.requireViewById(R.id.statusIcons)
     private val mShadeCarrierGroup: ShadeCarrierGroup = header.requireViewById(R.id.carrier_group)
