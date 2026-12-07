@@ -172,6 +172,14 @@ constructor(
     private var roundedCorners = 0
     private var cutout: DisplayCutout? = null
     private var lastInsets: WindowInsets? = null
+
+    private val headerLayoutChangeListener =
+        View.OnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+            if (right - left != oldRight - oldLeft) {
+                header.post { lastInsets?.let { updateConstraintsForInsets(header, it) } }
+            }
+        }
+
     private var nextAlarmIntent: PendingIntent? = null
 
     private val showBatteryEstimate = MutableStateFlow(false)
@@ -420,6 +428,7 @@ constructor(
         updateCarrierGroupPadding()
 
         header.setOnApplyWindowInsetsListener(insetListener)
+        header.addOnLayoutChangeListener(headerLayoutChangeListener)
 
         clock.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
             val newPivot = if (v.isLayoutRtl) v.width.toFloat() else 0f
@@ -439,6 +448,7 @@ constructor(
     }
 
     override fun onViewDetached() {
+        header.removeOnLayoutChangeListener(headerLayoutChangeListener)
         clock.setOnClickListener(null)
         privacyIconsController.chipVisibilityListener = null
         dumpManager.unregisterDumpable(this::class.java.simpleName)
